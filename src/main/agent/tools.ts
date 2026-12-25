@@ -1,6 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { createPatch } from 'diff';
-import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ApprovalDetail } from '../../shared/api.ts';
 import { clip, runCommand } from './command.ts';
@@ -40,6 +40,7 @@ const MAX_FILES = 500;
 const MAX_MATCHES = 200;
 const MAX_LINES = 2000;
 const MAX_SEARCH_BYTES = 1_000_000;
+const MAX_DIFF_CHARS = 60_000;
 
 const REJECTED = '用户拒绝了这个操作。不要换一种方式重复尝试，请调整方案或向用户说明。';
 
@@ -209,6 +210,65 @@ const TOOLS: Record<string, Tool> = {
         throw new ToolError('old_text 出现了多次，请多带几行上下文，使它唯一');
       }
       return applyEdit(file, before, before.slice(0, at) + newText + before.slice(at + oldText.length), ctx);
+    },
+  },
+
+  delete_file: {
+    description: '删除项目里的一个文件。执行前需要用户批准。',
+    properties: { path: { type: 'string', description: '相对项目根目录的文件路径' } },
+    required: ['path'],
+    title: (i) => `删除 ${i.path}`,
+    async run(input, ctx) {
+      const file = await resolveInside(ctx.root, input.path as string, true);
+      if (passesThrough(path.relative(ctx.root, file), '.wadent')) throw new ToolError('.wadent 由程序管理，不能删除');
+      const before = await readText(file);
+      if (before === null) throw new ToolError(`文件不存在：${input.path}`);
+      const rel = show(ctx.root, file);
+      const lines = before.split(/\r?\n/);
+      const patch = [
+        `--- a/${rel}`, `+++ /dev/null`, `@@ -1,${Math.min(lines.length, 400)} +0,0 @@`,
+        ...lines.slice(0, 400).map((l) => `-${l}`),
+        lines.length > 400 ? `…（共 ${lines.length} 行）` : '',
+      ].join('\n');
+      const approved = await ctx.approve({ kind: 'edit', path: rel, isNew: false, patch });
+      if (!approved) throw new ToolError(REJECTED);
+      await resolveInside(ctx.root, file, true);
+      if ((await readText(file)) !== before) {
+        ctx.seen.delete(file);
+        throw new ToolError('等待审批期间文件被改动过，请重新读取后再删除');
+      }
+      await rm(file);
+      ctx.seen.delete(file);
+      ctx.journal.recordDelete(file, before);
+      return `已删除 ${rel}`;
+    },
+  },
+
+  task_diff: {
+    description: '查看本次任务通过文件工具做过的全部修改（相对任务开始前），包括新建、改动和删除的文件。不需要用户批准。',
+    properties: {},
+    required: [],
+    title: () => '查看本次改动',
+    async run(_input, ctx) {
+      const changes = await ctx.journal.allChanges();
+      if (changes.length === 0) return '本次任务还没有通过文件工具修改任何文件。';
+      const parts: string[] = [];
+      let budget = MAX_DIFF_CHARS;
+      for (const c of changes) {
+        const rel = show(ctx.root, c.file);
+        const patch =
+          c.current === null
+            ? `--- a/${rel}\n+++ /dev/null\n（文件已被删除，共 ${c.original?.split('\n').length ?? 0} 行原内容）`
+            : (createPatch(rel, c.original ?? '', c.current, '', '', { context: 3 }) ??
+              `(新建文件，共 ${c.current.split('\n').length} 行)\n${c.current.slice(0, 2000)}`);
+        if (patch.length > budget) {
+          parts.push(`…（改动过大，只显示了前面部分，共 ${changes.length} 个文件）`);
+          break;
+        }
+        budget -= patch.length;
+        parts.push(patch);
+      }
+      return parts.join('\n').slice(0, MAX_DIFF_CHARS) || '没有改动';
     },
   },
 

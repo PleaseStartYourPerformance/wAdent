@@ -106,6 +106,48 @@ describe('修改文件', () => {
   });
 });
 
+describe('删除文件', () => {
+  test('删除要批准，撤销能还原，被改过就不覆盖', async () => {
+    await put('doomed.txt', 'goodbye');
+    const { ctx, asked } = context();
+    await runTool('read_file', { path: 'doomed.txt' }, ctx);
+    assert.equal((await runTool('write_file', { path: 'doomed.txt', content: 'x' }, context(false).ctx)).ok, false);
+    const r = await runTool('delete_file', { path: 'doomed.txt' }, ctx);
+    assert.equal(r.ok, true, r.output);
+    assert.equal(asked.length, 1);
+    assert.match((asked[0] as { patch: string }).patch, /-goodbye/);
+    await assert.rejects(get('doomed.txt'));
+    assert.equal((await runTool('task_diff', {}, ctx)).output.includes('已被删除'), true);
+    assert.deepEqual(await ctx.journal.rollback(root), { restored: 1, skipped: [] });
+    assert.equal(await get('doomed.txt'), 'goodbye');
+
+    // Deleting a file the tools created leaves nothing behind on rollback.
+    const c2 = context();
+    await runTool('write_file', { path: 'temp.txt', content: 'tmp' }, c2.ctx);
+    await runTool('delete_file', { path: 'temp.txt' }, c2.ctx);
+    assert.deepEqual(await c2.ctx.journal.rollback(root), { restored: 1, skipped: [] });
+    await assert.rejects(get('temp.txt'));
+
+    // Someone recreated the file while the agent worked: rollback must not delete their version.
+    const c3 = context();
+    await put('keep.txt', 'mine');
+    await runTool('read_file', { path: 'keep.txt' }, c3.ctx);
+    await runTool('delete_file', { path: 'keep.txt' }, c3.ctx);
+    await put('keep.txt', 'user version');
+    const res = await c3.ctx.journal.rollback(root);
+    assert.equal(res.restored, 0);
+    assert.deepEqual(res.skipped, ['keep.txt']);
+    assert.equal(await get('keep.txt'), 'user version');
+  });
+
+  test('删除受保护路径和不存在的文件', async () => {
+    const { ctx } = context();
+    for (const p of ['../x', '.wadent/guard.json', 'no-such.txt']) {
+      assert.equal((await runTool('delete_file', { path: p }, ctx)).ok, false, p);
+    }
+  });
+});
+
 test('撤销：恢复原内容，删除新建的文件和空文件夹，不碰别人改过的', async () => {
   await put('old.txt', 'v0');
   const { ctx } = context();

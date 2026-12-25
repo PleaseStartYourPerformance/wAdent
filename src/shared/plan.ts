@@ -1,5 +1,5 @@
 export const STEP_ACTIONS = [
-  'click', 'type', 'press', 'select', 'reload',
+  'click', 'type', 'press', 'select', 'reload', 'scroll', 'wait',
   'expect_text', 'expect_visible', 'expect_hidden', 'expect_count',
 ] as const;
 
@@ -104,6 +104,8 @@ export function describeStep(s: Step): string {
     case 'press': return `按键 ${s.value}`;
     case 'select': return `在 ${target} 选择“${s.value}”`;
     case 'reload': return '刷新页面';
+    case 'scroll': return `滚动到 ${target}`;
+    case 'wait': return `等待 ${s.value ?? ''}毫秒`;
     case 'expect_text': return `应看到 ${target} 显示“${s.value}”`;
     case 'expect_visible': return `应看到 ${target}`;
     case 'expect_hidden': return `不应看到 ${target}`;

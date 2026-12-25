@@ -139,6 +139,21 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal, option
           wc.reload();
         });
         return;
+      case 'scroll':
+        return until(() => evaluate(`(() => { const e = ${find(s)}[0]; if (!e) return '找不到可见的元素';
+          e.scrollIntoView({ block: 'center', behavior: 'instant' }); return null; })()`));
+      case 'wait': {
+        const ms = Number(s.value);
+        if (Number.isFinite(ms) && ms > 0) {
+          if (ms > CHECK_TIMEOUT * 1000) throw new Error(`等待 ${ms} 毫秒太长了`);
+          await sleep(ms);
+          return;
+        }
+        // Wait for a selector (or text) to appear, up to the step timeout.
+        if (!s.selector) return;
+        const probe = `(() => { const e = ${find({ action: 'expect_visible', selector: s.selector!, contains: s.contains })}; return e.length ? null : '元素还没出现'; })()`;
+        return until(() => evaluate(probe));
+      }
       case 'expect_text':
         return until(() => evaluate(`(() => { const t = ${find(s)}.map((e) => e.innerText || e.value || e.textContent || '');
           if (t.some((x) => x.includes(${JSON.stringify(s.value)}))) return null;

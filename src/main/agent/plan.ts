@@ -25,7 +25,8 @@ export const checkSchema = {
             type: 'string',
             enum: [...STEP_ACTIONS],
             description:
-              'click/type/select 需要 selector（type、select 还要 value）；press 需要 value；reload 刷新页面；' +
+              'click/type/select/scroll 需要 selector（type、select 还要 value；scroll 滚动到该元素）；press 需要 value；' +
+              'reload 刷新页面；wait 可给毫秒数（value 为整数）或给 selector 等它出现；' +
               'expect_text 需要 selector 和 value（包含即可）；expect_visible/expect_hidden 需要 selector；' +
               'expect_count 需要 selector 和 count（只数看得见的元素）',
           },
@@ -76,13 +77,21 @@ function parseStep(raw: unknown, where: string): Step {
   const action = STEP_ACTIONS.find((a) => a === raw.action);
   if (!action) throw new ToolError(`${where} 的 action 无效：${String(raw.action)}`);
   const step: Step = { action };
-  if (action !== 'press' && action !== 'reload') step.selector = str(raw.selector, `${where} 的 selector`);
+  // reload needs nothing; wait may name a selector or just a delay; press takes a key name.
+  if (action !== 'press' && action !== 'reload' && action !== 'wait') step.selector = str(raw.selector, `${where} 的 selector`);
+  else if (action === 'wait') {
+    if (typeof raw.selector === 'string' && raw.selector) step.selector = raw.selector;
+  }
   if (typeof raw.contains === 'string' && raw.contains) step.contains = raw.contains;
   if (action === 'type') {
     if (typeof raw.value !== 'string') throw new ToolError(`${where} 缺少 value`);
     step.value = raw.value;
   } else if (action === 'press' || action === 'select' || action === 'expect_text') {
     step.value = str(raw.value, `${where} 的 value`);
+  } else if (action === 'wait') {
+    // A number is milliseconds; a string is treated as a selector wait handled above.
+    if (typeof raw.value === 'number' && Number.isInteger(raw.value) && raw.value > 0) step.value = String(raw.value);
+    else if (typeof raw.value === 'string' && raw.value.trim()) step.value = raw.value.trim();
   }
   if (action === 'press' && !PRESS_KEYS.includes(step.value!)) {
     throw new ToolError(`${where} 不支持按键 ${step.value}，可用：${PRESS_KEYS.join('、')}`);
