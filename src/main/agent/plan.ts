@@ -1,0 +1,110 @@
+import type Anthropic from '@anthropic-ai/sdk';
+import { STEP_ACTIONS, type Check, type Plan, type Step } from '../../shared/plan.ts';
+import { ToolError } from './workspace.ts';
+
+export const PRESS_KEYS = ['Enter', 'Escape', 'Tab', 'Backspace', 'Delete', 'Space', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'];
+
+const text = (description: string) => ({ type: 'string', description });
+
+export const planTool: Anthropic.Tool = {
+  name: 'submit_plan',
+  description:
+    '提交计划和验收标准，等待用户批准。修改文件前必须先获批。批准后标准由程序保存和执行，你无法修改；' +
+    '你结束回复时程序会自动验收，不通过会把错误发回给你修复。标准写错了可以重新提交，但要用户再次批准。',
+  input_schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['summary', 'steps', 'checks'],
+    properties: {
+      summary: text('一句话说明要做什么'),
+      steps: { type: 'array', items: { type: 'string' }, description: '实施步骤，简短' },
+      checks: {
+        type: 'array',
+        description: '验收标准，至少一条，覆盖用户的每项要求',
+        items: {
+          type: 'object',
+          required: ['type', 'name'],
+          properties: {
+            type: { type: 'string', enum: ['command', 'browser'] },
+            name: text('用用户看得懂的话描述，如“能添加待办”'),
+            command: text('type=command 时必填：PowerShell 命令，退出码 0 为通过，必须能自己结束'),
+            page: text('type=browser 时必填：项目内的 HTML 文件路径，如 index.html。每条标准都在全新的浏览器环境中打开'),
+            steps: {
+              type: 'array',
+              description: 'type=browser 时必填：依次执行的操作和断言，至少一个 expect_*。页面有未捕获的异常也算不通过',
+              items: {
+                type: 'object',
+                required: ['action'],
+                properties: {
+                  action: {
+                    type: 'string',
+                    enum: [...STEP_ACTIONS],
+                    description:
+                      'click/type/select 需要 selector（type、select 还要 value）；press 需要 value；reload 刷新页面；' +
+                      'expect_text 需要 selector 和 value（包含即可）；expect_visible/expect_hidden 需要 selector；' +
+                      'expect_count 需要 selector 和 count（只数看得见的元素）',
+                  },
+                  selector: text('CSS 选择器。优先用稳定的 id 或 data-testid，写代码时必须照此实现'),
+                  contains: text('可选：只匹配包含这段文字的元素'),
+                  value: text(`输入内容、期望文字，或按键名（${PRESS_KEYS.join('、')}）`),
+                  count: { type: 'integer' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown, what: string): string => {
+  if (typeof v !== 'string' || !v.trim()) throw new ToolError(`${what} 不能为空`);
+  return v;
+};
+
+function parseStep(raw: unknown, where: string): Step {
+  if (!isObject(raw)) throw new ToolError(`${where} 必须是对象`);
+  const action = STEP_ACTIONS.find((a) => a === raw.action);
+  if (!action) throw new ToolError(`${where} 的 action 无效：${String(raw.action)}`);
+  const step: Step = { action };
+  if (action !== 'press' && action !== 'reload') step.selector = str(raw.selector, `${where} 的 selector`);
+  if (typeof raw.contains === 'string' && raw.contains) step.contains = raw.contains;
+  if (action === 'type') {
+    if (typeof raw.value !== 'string') throw new ToolError(`${where} 缺少 value`);
+    step.value = raw.value;
+  } else if (action === 'press' || action === 'select' || action === 'expect_text') {
+    step.value = str(raw.value, `${where} 的 value`);
+  }
+  if (action === 'press' && !PRESS_KEYS.includes(step.value!)) {
+    throw new ToolError(`${where} 不支持按键 ${step.value}，可用：${PRESS_KEYS.join('、')}`);
+  }
+  if (action === 'expect_count') {
+    if (!Number.isInteger(raw.count) || (raw.count as number) < 0) throw new ToolError(`${where} 的 count 必须是非负整数`);
+    step.count = raw.count as number;
+  }
+  return step;
+}
+
+/** Validates the model's plan and copies only the known fields, so what runs is what the user was shown. */
+export function parsePlan(raw: unknown): Plan {
+  if (!isObject(raw)) throw new ToolError('参数必须是对象');
+  if (!Array.isArray(raw.steps) || !Array.isArray(raw.checks)) throw new ToolError('steps 和 checks 必须是数组');
+  if (raw.checks.length === 0) throw new ToolError('至少需要一条验收标准');
+  if (raw.checks.length > 20) throw new ToolError('验收标准最多 20 条');
+  const checks = raw.checks.map((c: unknown, i): Check => {
+    const where = `第 ${i + 1} 条标准`;
+    if (!isObject(c)) throw new ToolError(`${where}必须是对象`);
+    const name = str(c.name, `${where}的 name`);
+    if (c.type === 'command') return { type: 'command', name, command: str(c.command, `${where}的 command`) };
+    if (c.type !== 'browser') throw new ToolError(`${where}的 type 必须是 command 或 browser`);
+    const page = str(c.page, `${where}的 page`);
+    if (!/\.html?$/i.test(page)) throw new ToolError(`${where}的 page 必须是项目内的 HTML 文件`);
+    if (!Array.isArray(c.steps)) throw new ToolError(`${where}缺少 steps`);
+    const steps = c.steps.map((s: unknown, n) => parseStep(s, `${where}第 ${n + 1} 步`));
+    if (!steps.some((s) => s.action.startsWith('expect_'))) throw new ToolError(`${where}没有任何 expect_* 断言，无法判断对错`);
+    return { type: 'browser', name, page, steps };
+  });
+  return { summary: str(raw.summary, 'summary'), steps: raw.steps.map((s, i) => str(s, `第 ${i + 1} 个步骤`)), checks };
+}
