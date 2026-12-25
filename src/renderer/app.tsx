@@ -1,20 +1,29 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { AgentEvent, AppInfo, ApprovalAnswer, ApprovalDetail, SettingsView } from '../shared/api.ts';
-import { describeStep, type CheckResult, type Plan } from '../shared/plan.ts';
+import { describeStep, type CheckResult, type Drill, type Exam, type Live, type Plan } from '../shared/plan.ts';
+import { Archive } from './archive.tsx';
+import { DrillView, ExamView, LivePane } from './inspection.tsx';
+import { messageOf } from './util.ts';
 
 type Item =
   | { kind: 'user' | 'text' | 'thinking' | 'notice' | 'error'; text: string }
-  | { kind: 'tool'; id: string; title: string; ok?: boolean; output?: string; approval?: ApprovalDetail; plan?: Plan }
-  | { kind: 'verify'; round: number; names: string[]; results?: CheckResult[] };
+  | { kind: 'tool'; id: string; title: string; ok?: boolean; output?: string; image?: string; approval?: ApprovalDetail; plan?: Plan }
+  | { kind: 'verify'; round: number; names: string[]; results?: CheckResult[] }
+  | { kind: 'exam'; exam?: Exam; asking: boolean }
+  | { kind: 'drill'; drill?: Drill };
 
 interface State {
   items: Item[];
   running: boolean;
   input: number;
   output: number;
+  /** Yuan; null once any part of it is unknown. */
+  cost: number | null;
+  /** The verification browser, while it is working. */
+  live: Live | null;
   /** Files the last task changed and that can be restored. */
   changed: number;
   hasReport: boolean;
@@ -22,7 +31,7 @@ interface State {
 
 type Action = AgentEvent | { type: 'sent'; text: string } | { type: 'failed'; text: string } | { type: 'cleared' } | { type: 'note'; text: string };
 
-const EMPTY: State = { items: [], running: false, input: 0, output: 0, changed: 0, hasReport: false };
+const EMPTY: State = { items: [], running: false, input: 0, output: 0, cost: 0, live: null, changed: 0, hasReport: false };
 
 function reduce(s: State, a: Action): State {
   const add = (item: Item, rest: Partial<State> = {}): State => ({ ...s, ...rest, items: [...s.items, item] });
@@ -47,34 +56,50 @@ function reduce(s: State, a: Action): State {
     case 'tool-start':
       return add({ kind: 'tool', id: a.id, title: a.title });
     case 'approval':
+      if (a.detail.kind === 'exam') return { ...s, live: null, items: s.items.map((i, n) => (n === s.items.length - 1 && i.kind === 'exam' ? { ...i, asking: true } : i)) };
       return patchTool(a.id, { approval: a.detail, ...(a.detail.kind === 'plan' && { plan: a.detail.plan }) });
     case 'tool-end':
-      return patchTool(a.id, { ok: a.ok, output: a.output, approval: undefined });
+      return patchTool(a.id, { ok: a.ok, output: a.output, image: a.image, approval: undefined });
     case 'note':
       return add({ kind: 'notice', text: a.text });
     case 'verify-start':
       return add({ kind: 'verify', round: a.round, names: a.names });
+    case 'live':
+      // A new check starts with an empty screen and no pointer.
+      return { ...s, live: s.live?.check === a.live.check ? { ...s.live, ...a.live } : a.live };
+    case 'exam-start':
+      return add({ kind: 'exam', asking: false });
+    case 'exam-end': {
+      const at = s.items.findLastIndex((i) => i.kind === 'exam');
+      return { ...s, live: null, items: s.items.with(at, { kind: 'exam', exam: a.exam, asking: false }) };
+    }
+    case 'drill-start':
+      return add({ kind: 'drill' });
+    case 'drill-end': {
+      const at = s.items.findLastIndex((i) => i.kind === 'drill');
+      return { ...s, items: s.items.with(at, { kind: 'drill', drill: a.drill }) };
+    }
+    case 'guarded':
+      return add({ kind: 'notice', text: `已把 ${a.added} 条通过的标准加入守护清单（共 ${a.total} 条），以后的任务都会自动复查。` });
     case 'verify-end':
       return {
         ...s,
+        live: null,
         hasReport: true,
         items: s.items.map((i) => (i.kind === 'verify' && i.round === a.round && !i.results ? { ...i, results: a.results } : i)),
       };
     case 'changes':
       return { ...s, changed: a.files };
     case 'usage':
-      return { ...s, input: s.input + a.input, output: s.output + a.output };
+      return { ...s, input: s.input + a.input, output: s.output + a.output, cost: a.cost === null || s.cost === null ? null : s.cost + a.cost };
     case 'done':
-      if (a.status === 'finished') return { ...s, running: false };
+      if (a.status === 'finished') return { ...s, running: false, live: null };
       return add(
         { kind: a.status === 'error' ? 'error' : 'notice', text: a.message ?? '任务已停止' },
-        { running: false },
+        { running: false, live: null },
       );
   }
 }
-
-/** Electron prefixes errors from the main process; show only the message. */
-const messageOf = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/^.*?Error: /s, '');
 
 function Patch({ text }: { text: string }) {
   const lines = text.split('\n').filter((l) => !/^(Index: |={10,}|--- |\+\+\+ |\\ No newline)/.test(l));
@@ -93,6 +118,7 @@ function PlanView({ plan }: { plan: Plan }) {
     <div className="plan">
       <p><b>{plan.summary}</b></p>
       <ol>{plan.steps.map((s, i) => <li key={i}>{s}</li>)}</ol>
+      {plan.retire && <p className="retire"><b>不再守护的旧行为：</b>{plan.retire.join('、')}</p>}
       <p><b>验收标准</b></p>
       {plan.checks.map((c, i) => (
         <details key={i} open={c.type === 'command'}>
@@ -119,7 +145,7 @@ function VerifyView({ item }: { item: Extract<Item, { kind: 'verify' }> }) {
       {item.results
         ? item.results.map((r, i) => (
             <details key={i} open={!r.passed && !baseline}>
-              <summary><span className={`state ${r.passed ? 'good' : 'bad'}`}>{r.passed ? '通过' : '未通过'}</span>{r.name}</summary>
+              <summary><span className={`state ${r.passed ? 'good' : 'bad'}`}>{r.passed ? '通过' : '未通过'}</span>{r.source === 'guard' && <span className="tag">旧功能</span>}{r.name}</summary>
               <pre className="patch">{r.detail}</pre>
               {r.screenshot && <img src={r.screenshot} alt={`${r.name} 的截图`} />}
             </details>
@@ -140,14 +166,14 @@ function Approval({ id, detail }: { id: string; detail: ApprovalDetail }) {
       {detail.kind === 'plan' ? (
         <>
           <PlanView plan={detail.plan} />
-          <p className="hint">批准后，程序会按这些标准自动验收；其中的命令会直接执行，不再逐条询问。</p>
+          <p className="hint">批准后，程序会按这些标准自动验收；其中的命令会直接执行，不再逐条询问，故障演习时还会在临时副本里重复执行。通过的标准会存进项目的 .wadent 文件夹，以后每次复查。</p>
         </>
       ) : detail.kind === 'edit' ? (
         <>
           <p>{detail.isNew ? '新建文件' : '修改文件'} <b>{detail.path}</b>，是否允许？</p>
           <Patch text={detail.patch} />
         </>
-      ) : (
+      ) : detail.kind === 'command' && (
         <>
           <p>在 {detail.cwd} 执行命令，是否允许？</p>
           <pre className="patch">{detail.command}</pre>
@@ -169,11 +195,14 @@ function Approval({ id, detail }: { id: string; detail: ApprovalDetail }) {
   );
 }
 
-function ItemView({ item }: { item: Item }) {
+/** Live pictures redraw the window many times a second; items that did not change are left alone. */
+const ItemView = memo(function ItemView({ item }: { item: Item }) {
   if (item.kind === 'thinking') {
     return <details className="thinking"><summary>思考过程</summary><p>{item.text}</p></details>;
   }
   if (item.kind === 'verify') return <VerifyView item={item} />;
+  if (item.kind === 'exam') return <ExamView exam={item.exam} asking={item.asking} />;
+  if (item.kind === 'drill') return <DrillView drill={item.drill} />;
   if (item.kind === 'text') {
     // Links stay plain text: the window never leaves its own page.
     return (
@@ -197,10 +226,11 @@ function ItemView({ item }: { item: Item }) {
         {item.plan && !item.approval && <PlanView plan={item.plan} />}
         {item.output && <pre className="patch">{item.output}</pre>}
       </details>
+      {item.image && <img className="seen" src={item.image} alt="AI 看到的网页" />}
       {item.approval && <Approval id={item.id} detail={item.approval} />}
     </div>
   );
-}
+});
 
 function SettingsDialog(p: { settings: SettingsView; onSaved(s: SettingsView): void; onClose(): void }) {
   const [baseUrl, setBaseUrl] = useState(p.settings.baseUrl);
@@ -249,6 +279,7 @@ function App() {
   const [info, setInfo] = useState<AppInfo>();
   const [settings, setSettings] = useState<SettingsView>();
   const [showSettings, setShowSettings] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
   const [state, dispatch] = useReducer(reduce, EMPTY);
   const [draft, setDraft] = useState('');
   const [confirmUndo, setConfirmUndo] = useState(false);
@@ -264,7 +295,7 @@ function App() {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [state.items, state.running, state.changed]); // The task bar shrinks the list when it appears.
+  }, [state.items, state.running, state.changed, state.live !== null]); // The task bar shrinks the list when it appears.
 
   if (!settings) return null;
 
@@ -295,6 +326,8 @@ function App() {
       if (next.workspace !== settings.workspace) dispatch({ type: 'cleared' });
       setSettings(next);
     });
+  const setOption = (option: Partial<Pick<SettingsView, 'strict' | 'slow'>>) =>
+    attempt(async () => setSettings(await window.wadent.setOptions({ strict: settings.strict, slow: settings.slow, ...option })));
   const reset = () =>
     attempt(async () => {
       await window.wadent.reset();
@@ -321,8 +354,9 @@ function App() {
         <button className="folder" disabled={state.running} onClick={pick} title={settings.workspace ?? ''}>
           {settings.workspace ?? '选择项目文件夹'}
         </button>
-        <span className="usage">{state.output > 0 && `输入 ${state.input} · 输出 ${state.output} tokens`}</span>
+        <span className="usage">{state.output > 0 && `${((state.input + state.output) / 1000).toFixed(1)}k tokens${state.cost ? ` · 约 ¥${state.cost.toFixed(3)}` : ''}`}</span>
         <button disabled={state.running || state.items.length === 0} onClick={reset}>新对话</button>
+        <button onClick={() => setShowArchive(true)}>档案</button>
         <button id="open-settings" disabled={state.running} onClick={() => setShowSettings(true)}>设置</button>
       </header>
 
@@ -349,6 +383,7 @@ function App() {
         ) : (
           state.items.map((item, i) => <ItemView key={item.kind === 'tool' ? item.id : i} item={item} />)
         )}
+        {state.live && <LivePane live={state.live} />}
       </div>
 
       {!state.running && (state.changed > 0 || state.hasReport) && (
@@ -374,6 +409,18 @@ function App() {
           : <button id="send" className="primary" disabled={!ready || !draft.trim()} onClick={send}>发送</button>}
       </div>
 
+      <div className="options">
+        <label title="验收通过后，再用隐藏考题和故障演习检查一遍。会多花一些时间和费用">
+          <input type="checkbox" checked={settings.strict} disabled={state.running} onChange={(e) => void setOption({ strict: e.target.checked })} />
+          严格验收（隐藏考题 + 故障演习）
+        </label>
+        <label title="放慢验收时的操作，方便看清每一步">
+          <input type="checkbox" checked={settings.slow} disabled={state.running} onChange={(e) => void setOption({ slow: e.target.checked })} />
+          慢放验收过程
+        </label>
+      </div>
+
+      {showArchive && <Archive hasProject={settings.workspace !== null} onClose={() => setShowArchive(false)} />}
       {showSettings && (
         <SettingsDialog settings={settings} onSaved={setSettings} onClose={() => setShowSettings(false)} />
       )}

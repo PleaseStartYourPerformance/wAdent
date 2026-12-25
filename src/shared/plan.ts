@@ -20,6 +20,8 @@ export interface Plan {
   summary: string;
   steps: string[];
   checks: Check[];
+  /** Names of guards that this task intentionally makes obsolete. */
+  retire?: string[];
 }
 
 export interface CheckResult {
@@ -30,12 +32,69 @@ export interface CheckResult {
   durationMs: number;
   /** JPEG data URL. */
   screenshot?: string;
+  /** The page could not even be operated as described, so nothing was judged. */
+  stuck?: boolean;
+  /** Absent for the checks of the plan itself. */
+  source?: 'guard';
+}
+
+/** A check from an earlier task that must keep passing. */
+export interface Guard {
+  check: Check;
+  task: string;
+  date: string;
+  /** False for a command that was not approved on this computer; it is not run. */
+  trusted: boolean;
+}
+
+export interface ExamResult extends CheckResult {
+  check: Check;
+  basis: string;
+  verdict: 'passed' | 'failed' | 'invalid';
+}
+
+/** Questions by an independent examiner that the author of the code had not seen. */
+export interface Exam {
+  results: ExamResult[];
+  /** Questions thrown away because they were invalid or not based on the user's words. */
+  dropped: number;
+  note?: string;
+  decision?: 'fix' | 'ignore';
+}
+
+/** A deliberate fault, and the check that noticed it. */
+export interface Fault {
+  file: string;
+  line: number;
+  what: string;
+  before: string;
+  after: string;
+  caughtBy: string | null;
+}
+
+export interface Drill {
+  faults: Fault[];
+  note?: string;
+}
+
+/** What the verification browser is doing right now. */
+export interface Live {
+  check: string;
+  step?: string;
+  /** JPEG data URL. */
+  image?: string;
+  /** Mouse position as a fraction of the page. */
+  at?: { x: number; y: number };
 }
 
 export interface Round {
   round: number;
   results: CheckResult[];
 }
+
+/** Two checks with the same key test the same thing, whatever they are called. */
+export const checkKey = (c: Check): string =>
+  JSON.stringify(c.type === 'command' ? [c.command] : [c.page, c.steps.map((s) => [s.action, s.selector, s.contains, s.value, s.count])]);
 
 export function describeStep(s: Step): string {
   const target = `${s.selector ?? ''}${s.contains ? `（含“${s.contains}”）` : ''}`;

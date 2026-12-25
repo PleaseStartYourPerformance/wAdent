@@ -22,6 +22,16 @@ export class Journal {
     return [...this.entries.keys()].map((f) => path.relative(root, f));
   }
 
+  /** What the task did to each file so far: its content before, and now. Deleted or unreadable files are left out. */
+  async changes(): Promise<{ file: string; original: string | null; current: string }[]> {
+    const list = [];
+    for (const [file, e] of this.entries) {
+      const current = await readText(file).catch(() => null);
+      if (current !== null && current !== e.original) list.push({ file, original: e.original, current });
+    }
+    return list;
+  }
+
   record(file: string, before: string | null, after: string, createdDir?: string) {
     const known = this.entries.get(file);
     this.entries.set(file, {

@@ -13,8 +13,9 @@ function relativeInside(root: string, target: string): string | null {
 }
 
 // Windows ignores trailing dots and spaces, so ".git." is the same folder as ".git".
-const touchesGit = (rel: string) =>
-  rel.split(path.sep).some((s) => s.replace(/[. ]+$/, '').toLowerCase() === '.git');
+export const passesThrough = (rel: string, folder: string) =>
+  rel.split(path.sep).some((s) => s.replace(/[. ]+$/, '').toLowerCase() === folder);
+const touchesGit = (rel: string) => passesThrough(rel, '.git');
 
 /**
  * Resolves a model-supplied path and refuses anything outside the workspace,

@@ -12,7 +12,7 @@ const TYPES: Record<string, string> = {
 };
 
 /** Serves the project over HTTP on this computer only: ES modules do not load from file://. */
-export async function serveProject(root: string, page: string) {
+export async function serveProject(root: string, page: string, overlay?: Map<string, string>) {
   const pageDir = path.dirname(page);
   const server = createServer(async (req, res) => {
     try {
@@ -20,8 +20,9 @@ export async function serveProject(root: string, page: string) {
       const asked = decodeURIComponent(new URL(req.url ?? '/', 'http://localhost').pathname).slice(1) || 'index.html';
       // Build output such as dist/index.html refers to /assets/…, relative to its own folder.
       for (const candidate of [asked, path.join(pageDir, asked)]) {
-        const body = await readFile(await resolveInside(root, candidate)).catch(() => null);
-        if (!body) continue;
+        const file = await resolveInside(root, candidate);
+        const body = overlay?.get(file.toLowerCase()) ?? (await readFile(file).catch(() => null));
+        if (body === null) continue;
         res.writeHead(200, {
           'content-type': TYPES[path.extname(candidate).toLowerCase()] ?? 'application/octet-stream',
           'cache-control': 'no-store',

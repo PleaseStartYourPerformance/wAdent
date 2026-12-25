@@ -9,6 +9,9 @@ import { serveProject } from './static-server.ts';
 
 const STEP_TIMEOUT = 5_000;
 const CHECK_TIMEOUT = 60_000;
+// Damaged pages often hang on purpose; the undamaged one has just passed in far less than this.
+const QUICK_STEP_TIMEOUT = 2_000;
+const QUICK_CHECK_TIMEOUT = 10_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const KEYS: Record<string, [code: number, text?: string]> = {
@@ -24,20 +27,22 @@ const FIND = `((sel, contains) => [...document.querySelectorAll(sel)].filter((e)
 }))`;
 
 /** Plays the steps in a hidden, isolated browser window with real mouse and keyboard events. */
-export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
+export const runBrowserCheck: BrowserRunner = async (root, check, signal, options = {}) => {
+  const { overlay, quick, slow, onLive, width = 1280 } = options;
+  const height = width < 600 ? 844 : 800;
   const file = await resolveInside(root, check.page);
   if (!(await stat(file).catch(() => null))?.isFile()) return { passed: false, detail: `页面不存在：${check.page}` };
   signal.throwIfAborted();
 
-  const server = await serveProject(root, path.relative(root, file));
+  const server = await serveProject(root, path.relative(root, file), overlay);
   // An in-memory profile per check: no logins, no storage left over from another check.
   const profile = session.fromPartition(`verify-${randomUUID()}`);
   profile.setPermissionRequestHandler((_wc, _permission, done) => done(false));
   profile.on('will-download', (e) => e.preventDefault());
   const win = new BrowserWindow({
     show: false,
-    width: 1280,
-    height: 800,
+    width,
+    height,
     webPreferences: {
       session: profile, offscreen: true, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
     },
@@ -45,9 +50,18 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
   const wc = win.webContents;
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.setAudioMuted(true);
+  let painted = 0;
+  if (onLive) {
+    wc.on('paint', (_e, _dirty, image) => {
+      if (Date.now() - painted < 80) return;
+      painted = Date.now();
+      onLive({ check: check.name, image: `data:image/jpeg;base64,${image.resize({ width: 800 }).toJPEG(60).toString('base64')}` });
+    });
+  }
 
   const log: string[] = [];
   const errors: string[] = [];
+  let stuck = false;
   const cdp = (method: string, params: object = {}) => wc.debugger.sendCommand(method, params);
   const evaluate = async <T>(expression: string): Promise<T> => {
     const r = await cdp('Runtime.evaluate', { expression, returnByValue: true });
@@ -60,7 +74,7 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
 
   /** Retries until the probe returns null (satisfied); otherwise throws its last explanation. */
   const until = async (probe: () => Promise<string | null>) => {
-    const deadline = Date.now() + STEP_TIMEOUT;
+    const deadline = Date.now() + (quick ? QUICK_STEP_TIMEOUT : STEP_TIMEOUT);
     for (;;) {
       const problem = await probe().catch((e: Error) => e.message);
       if (problem === null) return;
@@ -80,6 +94,8 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
       at = p;
       return null;
     });
+    onLive?.({ check: check.name, at: { x: at.x / width, y: at.y / height } });
+    if (slow) await sleep(450); // Lets the pointer shown to the user arrive first.
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
@@ -155,11 +171,14 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
     await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
     await win.loadURL(server.url);
     for (const s of check.steps) {
+      onLive?.({ check: check.name, step: describeStep(s) });
+      if (slow) await sleep(350);
       try {
         await perform(s);
         log.push(`✓ ${describeStep(s)}`);
       } catch (e) {
         log.push(`✗ ${describeStep(s)}：${(e as Error).message}`);
+        stuck = !s.action.startsWith('expect_');
         return false;
       }
       await sleep(50);
@@ -170,10 +189,11 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
   let timer: NodeJS.Timeout | undefined;
   let onAbort = () => {};
   try {
+    const limit = quick ? QUICK_CHECK_TIMEOUT : CHECK_TIMEOUT * (slow ? 3 : 1);
     const work = play();
     work.catch(() => {}); // It may still fail after a timeout has already decided the result.
     const cut = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`超过 ${CHECK_TIMEOUT / 1000} 秒未完成`)), CHECK_TIMEOUT);
+      timer = setTimeout(() => reject(new Error(`超过 ${limit / 1000} 秒未完成`)), limit);
       onAbort = () => reject(new Error('已停止'));
       signal.addEventListener('abort', onAbort, { once: true });
     });
@@ -184,11 +204,18 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal) => {
       log.push(`✗ ${(e as Error).message}`);
     }
     if (errors.length) log.push(...[...new Set(errors)].slice(0, 5).map((e) => `✗ 页面脚本报错：${e}`));
+    if (options.text) {
+      await sleep(300); // Lets the first render settle.
+      const text = await evaluate<string>('document.body?.innerText ?? ""').catch(() => '');
+      log.push(`可见文字：\n${text.slice(0, 4000) || '（没有文字）'}`);
+    }
+    if (quick) return { passed: passed && errors.length === 0, detail: '' };
     const shot = await Promise.race([wc.capturePage().catch(() => null), sleep(3000).then(() => null)]);
     return {
       passed: passed && errors.length === 0,
       detail: [`打开 ${check.page}`, ...log].join('\n'),
       screenshot: shot && !shot.isEmpty() ? `data:image/jpeg;base64,${shot.toJPEG(80).toString('base64')}` : undefined,
+      ...(stuck && errors.length === 0 ? { stuck: true } : {}),
     };
   } finally {
     clearTimeout(timer);

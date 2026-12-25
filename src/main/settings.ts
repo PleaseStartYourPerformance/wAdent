@@ -9,6 +9,8 @@ interface Stored {
   /** Encrypted with the Windows account's key (DPAPI), base64. */
   encryptedKey: string | null;
   workspace: string | null;
+  strict: boolean;
+  slow: boolean;
 }
 
 const DEFAULTS: Stored = {
@@ -16,6 +18,8 @@ const DEFAULTS: Stored = {
   model: 'deepseek-flash',
   encryptedKey: null,
   workspace: null,
+  strict: true,
+  slow: false,
 };
 
 const file = () => path.join(app.getPath('userData'), 'settings.json');
@@ -52,6 +56,8 @@ export function viewSettings(): SettingsView {
     model: s.model,
     hasKey: decrypt(s.encryptedKey) !== null,
     workspace: s.workspace && isDir(s.workspace) ? s.workspace : null,
+    strict: s.strict,
+    slow: s.slow,
   };
 }
 
@@ -73,6 +79,11 @@ export function updateSettings(input: SettingsInput): SettingsView {
     next.encryptedKey = safeStorage.encryptString(key).toString('base64');
   }
   save(next);
+  return viewSettings();
+}
+
+export function setOptions(o: Pick<SettingsView, 'strict' | 'slow'>): SettingsView {
+  save({ ...load(), strict: Boolean(o.strict), slow: Boolean(o.slow) });
   return viewSettings();
 }
 

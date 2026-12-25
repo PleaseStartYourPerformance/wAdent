@@ -70,6 +70,17 @@ const mock = await startMock([
   say('待办清单已经全部完成！'),
   { blocks: [{ type: 'text', text: '列表的选择器写错了，我来修正。' }, call('9', 'edit_file', { path: 'index.html', old_text: "'#lists'", new_text: "'#list'" })] },
   say('已修正列表选择器。'),
+  // The examiner: one question finds a real problem, one is not based on the request, one cannot be carried out.
+  { blocks: [call('10', 'submit_exam', { questions: [
+    { type: 'browser', name: '连按两次回车只添加一条', page: 'index.html', basis: '能添加', steps: [
+      { action: 'type', selector: '#title', value: '买菜' }, { action: 'press', value: 'Enter' }, { action: 'press', value: 'Enter' },
+      { action: 'expect_count', selector: '#list li', count: 1 },
+    ] },
+    { type: 'browser', name: '能拖动排序', page: 'index.html', basis: '支持拖动排序', steps: [{ action: 'expect_visible', selector: '#drag' }] },
+    { type: 'browser', name: '找不到按钮的题', page: 'index.html', basis: '清空', steps: [{ action: 'click', selector: '#nope' }, { action: 'expect_visible', selector: 'h1' }] },
+  ] })] },
+  { blocks: [call('11', 'edit_file', { path: 'index.html', old_text: 'if (t) items.push(t); render(); };', new_text: "if (t) items.push(t); document.querySelector('#title').value = ''; render(); };" }), call('12', 'look_at_page', { page: 'index.html' })] },
+  say('添加后会清空输入框。'),
 ]);
 // The folder picker is a native dialog, so the project is preset; everything else goes through the UI.
 writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ workspace: project }));
@@ -100,7 +111,7 @@ try {
   await type('#base-url', mock.url);
   await click('保存');
 
-  await type('#prompt', '做一个待办清单网页');
+  await type('#prompt', '做一个待办清单网页，能添加和清空');
   await click('发送');
   await app.waitFor(/批准计划/);
   await app.screenshot(path.join(shots, '1-plan.png'));
@@ -117,24 +128,44 @@ try {
   await app.screenshot(path.join(shots, '3-verify-failed.png'));
   assert.match(failed, /通过\s*逻辑测试通过/, 'node --test must work without Node.js installed');
   await app.waitFor(/第 2 轮验收：全部通过/, 40_000);
+  await app.waitFor(/隐藏考题：1 道中 1 道未通过/, 40_000);
+  await app.screenshot(path.join(shots, '5-exam.png'));
+  await click('确实是问题，让 AI 修复');
+  await app.waitFor(/第 3 轮验收：全部通过/, 40_000);
+  const drill = await app.waitFor(/故障演习：弄坏 (\d+) 处，发现了 (\d+) 处/, 100_000);
+  await app.waitFor(/加入守护清单（共 4 条）/);
   await app.waitFor(/本次任务修改了 5 个文件/);
+  const [, planted, noticed] = drill.match(/弄坏 (\d+) 处，发现了 (\d+) 处/);
+  assert.ok(Number(planted) >= 4 && Number(noticed) >= 3, `drill: ${noticed} of ${planted}`);
+  assert.match(read('index.html'), /#title'\)\.value = ''/, 'the drill must not touch the project');
   const hidden = await app.evaluate("(() => { const e = document.querySelector('.stream'); return e.scrollHeight - e.scrollTop - e.clientHeight; })()");
   assert.ok(hidden < 2, `the newest content must stay in view, but ${hidden}px are hidden`);
   await app.screenshot(path.join(shots, '4-verify-passed.png'));
 
   assert.equal(existsSync(path.join(project, 'should-not-exist.txt')), false, 'rejected command must not run');
-  assert.equal(mock.requests.length, 5);
+  assert.equal(mock.requests.length, 8);
+  assert.equal(mock.requests[5].body.messages.length, 1, 'the examiner must start fresh');
+  const looked = mock.requests[7].body.messages.at(-1).content.at(-1).content;
+  assert.ok(looked[1].source.data.length > 1000 && looked[0].text.includes('待办清单'), 'the model must see the page');
   assert.ok(mock.requests.every((r) => r.key === KEY));
   const feedback = JSON.stringify(mock.requests[3].body.messages.at(-1));
   assert.match(feedback, /replaceChildren[\s\S]*index\.html 第 \d+ 行/, 'the model must see the real page error');
   const stored = readFileSync(path.join(profile, 'settings.json'), 'utf8');
   assert.ok(JSON.parse(stored).encryptedKey && !stored.includes(KEY), 'key must be stored encrypted');
 
+  await click('档案');
+  const archive = await app.waitFor(/诚信档案[\s\S]*连按两次回车只添加一条/);
+  assert.match(archive, /0%\s*的任务[\s\S]*拦下 2 次假完成[\s\S]*确认 1 个/);
+  await app.screenshot(path.join(shots, '6-archive.png'));
+  await click('关闭');
+  assert.equal(JSON.parse(read('.wadent/guard.json')).guards.length, 4);
+
   await click('撤销修改');
   await click('确认撤销');
   await app.waitFor(/已撤销 5 个文件的修改/);
   assert.equal(read('README.md'), '原始内容\n');
   assert.equal(existsSync(path.join(project, 'index.html')), false);
+  assert.equal(existsSync(path.join(project, '.wadent')), false, 'guards of undone work must go too');
   console.log('PASS e2e');
 } catch (e) {
   code = 1;

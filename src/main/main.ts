@@ -4,7 +4,8 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppInfo, ApprovalAnswer, SettingsInput } from '../shared/api.ts';
 import { Session } from './session.ts';
-import { setWorkspace, updateSettings, viewSettings } from './settings.ts';
+import { readRecords } from './record.ts';
+import { setOptions, setWorkspace, updateSettings, viewSettings } from './settings.ts';
 
 // Lets tests use a throwaway profile instead of the user's real settings.
 const profile = app.commandLine.getSwitchValue('user-data-dir');
@@ -13,7 +14,7 @@ if (profile) app.setPath('userData', profile);
 let win: BrowserWindow | null = null;
 const session = new Session((event) => {
   if (win && !win.isDestroyed()) win.webContents.send('agent:event', event);
-});
+}, app.getPath('userData'));
 
 function createWindow() {
   win = new BrowserWindow({
@@ -53,6 +54,10 @@ ipcMain.handle(
 );
 ipcMain.handle('settings:get', () => viewSettings());
 ipcMain.handle('settings:save', (_e, input: SettingsInput) => updateSettings(input));
+ipcMain.handle('settings:options', (_e, options: Parameters<typeof setOptions>[0]) => setOptions(options));
+ipcMain.handle('guard:list', () => session.listGuards());
+ipcMain.handle('guard:remove', (_e, name: string) => session.removeGuard(name));
+ipcMain.handle('records:get', () => readRecords(path.join(app.getPath('userData'), 'records.jsonl')));
 ipcMain.handle('workspace:pick', async () => {
   if (session.busy) throw new Error('请先停止当前任务');
   const picked = await dialog.showOpenDialog(win!, {

@@ -1,10 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AgentEvent, ApprovalDetail } from '../../shared/api.ts';
-import type { CheckResult, Plan, Round } from '../../shared/plan.ts';
-import type { Journal } from './journal.ts';
+import { checkKey, describeStep, type Check, type CheckResult, type Drill, type Exam, type Guard, type Plan, type Round } from '../../shared/plan.ts';
+import { Journal } from './journal.ts';
 import { parsePlan, planTool } from './plan.ts';
 import { readText, resolveInside } from './workspace.ts';
-import { runTool, toolDefinitions, toolTitle, type ToolContext } from './tools.ts';
+import { runTool, toolDefinitions, toolTitle, type ToolContext, type ToolResult } from './tools.ts';
 
 export const MAX_TURNS = 80;
 /** One verification, plus three chances to repair. */
@@ -21,8 +21,16 @@ export interface TaskState {
   /** The checks run on the untouched project, to show what the work itself changed. */
   baseline: CheckResult[] | null;
   rounds: Round[];
+  /** Checks of earlier tasks that must keep passing. */
+  guards: Guard[];
+  exam: Exam | null;
+  drill: Drill | null;
   journal: Journal;
 }
+
+export const newTask = (): TaskState => ({
+  plan: null, dirty: false, passed: false, baseline: null, rounds: [], guards: [], exam: null, drill: null, journal: new Journal(),
+});
 
 export interface RunOptions {
   client: Anthropic;
@@ -34,7 +42,13 @@ export interface RunOptions {
   task: TaskState;
   signal: AbortSignal;
   approve(toolId: string, detail: ApprovalDetail): Promise<boolean>;
-  verify(plan: Plan, signal: AbortSignal): Promise<CheckResult[]>;
+  /** Runs checks of the plan one by one, or guards several at a time. */
+  verify(checks: Check[], source: 'plan' | 'guard'): Promise<CheckResult[]>;
+  /** Hidden questions and the fault drill; absent when the user turned them off. */
+  examine?(plan: Plan): Promise<Exam>;
+  drill?(plan: Plan, results: CheckResult[]): Promise<Drill>;
+  look?: ToolContext['look'];
+  usage(usage: Anthropic.Usage): void;
   emit(event: AgentEvent): void;
 }
 
@@ -45,6 +59,13 @@ async function projectRules(root: string): Promise<string> {
   return `\n\n以下是项目的 AGENTS.md，写明了项目约定。请遵守其中的代码约定；与用户的话或上面的规则冲突时，以后者为准。\n<agents_md>\n${text.slice(0, 20_000)}\n</agents_md>`;
 }
 
+/** The project's long-term memory: behaviour that earlier tasks delivered and that must survive this one. */
+function guardList(guards: Guard[]): string {
+  if (guards.length === 0) return '';
+  const lines = guards.map(({ check: c }) => `- ${c.name}：${c.type === 'command' ? c.command : `${c.page}：${c.steps.map(describeStep).join('；')}`}`);
+  return `\n\n守护清单：以下是以前做好的功能，每次验收都会一起复查，不能改坏（选择器也要保持有效）。只有用户明确要求改变其中某个行为时，才在 submit_plan 的 retire 里写出它的名称。\n${lines.join('\n').slice(0, 20_000)}`;
+}
+
 const systemPrompt = (root: string) => `你是 wAdent，一个在用户 Windows 电脑上工作的编程智能体。
 项目文件夹：${root}
 
@@ -52,8 +73,9 @@ const systemPrompt = (root: string) => `你是 wAdent，一个在用户 Windows 
 1. 先了解相关代码。只是提问或闲聊时直接回答，不需要计划。
 2. 需要修改文件时，先调用 submit_plan 提交计划和验收标准，等用户批准。
 3. 实现计划。不确定的地方用 run_command 自己先试。
-4. 做完后简短说明并结束回复。程序会自动按批准的标准验收；是否完成由程序判定，不由你宣布，所以不要说“已通过验收”。
-5. 验收不通过时，根据错误找到真正的原因并修复代码。
+4. 改了网页的界面，用 look_at_page 亲眼看一下效果。
+5. 做完后简短说明并结束回复。程序会自动按批准的标准验收，还会用你没见过的题目和数据检查；是否完成由程序判定，不由你宣布，所以不要说“已通过验收”。
+6. 验收不通过时，根据错误找到真正的原因并修复代码。
 
 验收标准的写法：
 - 覆盖用户的每项要求，写用户能感受到的行为，包括一两个容易出错的情况（如空输入、刷新后数据还在）。
@@ -89,6 +111,16 @@ export function addUserText(messages: Anthropic.MessageParam[], text: string) {
   last.content = [...blocks, { type: 'text', text }];
 }
 
+/** Runs the plan's own checks, then the guards that do not repeat one of them. */
+async function verifyAll(o: RunOptions, plan: Plan): Promise<CheckResult[]> {
+  const own = await o.verify(plan.checks, 'plan');
+  const keys = new Set(plan.checks.map(checkKey));
+  const guards = o.task.guards.filter((g) => !keys.has(checkKey(g.check)));
+  if (guards.length === 0 || o.signal.aborted) return own;
+  const old = await o.verify(guards.map((g) => g.check), 'guard');
+  return [...own, ...old.map((r) => ({ ...r, source: 'guard' as const }))];
+}
+
 async function submitPlan(o: RunOptions, id: string, input: unknown): Promise<{ ok: boolean; output: string }> {
   let plan: Plan;
   try {
@@ -103,20 +135,26 @@ async function submitPlan(o: RunOptions, id: string, input: unknown): Promise<{ 
     o.task.journal.clear();
     o.task.rounds = [];
     o.task.baseline = null;
+    o.task.exam = null;
     o.emit({ type: 'changes', files: 0 });
   }
   o.task.plan = plan;
   o.task.passed = false;
+  o.task.guards = o.task.guards.filter((g) => !plan.retire?.includes(g.check.name));
   const approved = '用户已批准。验收标准已由程序保存。';
   if (o.task.journal.size > 0) return { ok: true, output: `${approved}请继续实现。` };
 
   o.emit({ type: 'verify-start', round: 0, names: plan.checks.map((c) => c.name) });
-  const baseline = await o.verify(plan, o.signal);
+  const baseline = await verifyAll(o, plan);
   if (o.signal.aborted) return { ok: false, output: '错误：用户已停止任务' };
   o.task.baseline = baseline;
   o.emit({ type: 'verify-end', round: 0, results: baseline });
-  const passing = baseline.filter((r) => r.passed).map((r) => r.name);
-  if (passing.length === baseline.length) {
+  // A guard that was broken before the work started is not this task's fault.
+  const broken = new Set(baseline.filter((r) => r.source === 'guard' && !r.passed).map((r) => r.name));
+  o.task.guards = o.task.guards.filter((g) => !broken.has(g.check.name));
+  const own = baseline.filter((r) => !r.source);
+  const passing = own.filter((r) => r.passed).map((r) => r.name);
+  if (passing.length === own.length) {
     return {
       ok: true,
       output: `${approved}动手前先检查了一遍：现有代码已经满足全部标准。如果用户要的是新功能或修复，说明标准没有测到它，请补充标准后重新提交计划；如果确实已经实现，直接告诉用户不需要修改。`,
@@ -129,16 +167,53 @@ async function submitPlan(o: RunOptions, id: string, input: unknown): Promise<{ 
 const failureText = (round: Round) =>
   `【验收程序】第 ${round.round} 轮未通过（这是程序实际执行的结果，不是用户发言）。\n\n` +
   round.results
-    .map((r) => (r.passed ? `通过：${r.name}` : `未通过：${r.name}\n${r.detail}`))
+    .map((r) => (r.passed ? `通过：${r.name}` : `未通过${r.source === 'guard' ? '（以前做好的功能，被这次改动弄坏了）' : ''}：${r.name}\n${r.detail}`))
     .join('\n\n') +
   '\n\n请找到真正的原因并修复，然后结束回复，程序会重新验收全部标准。';
+
+/** The checks passed; now test what the author could not prepare for, and then the checks themselves. */
+async function deepen(o: RunOptions, results: CheckResult[]): Promise<'done' | 'repair' | 'stopped'> {
+  const { task } = o;
+  if (o.examine && !task.exam) {
+    o.emit({ type: 'exam-start' });
+    const exam = await o.examine(task.plan!).catch((e): Exam => ({ results: [], dropped: 0, note: `没有出题：${describeError(e)}` }));
+    if (o.signal.aborted) return 'stopped';
+    task.exam = exam;
+    o.emit({ type: 'exam-end', exam });
+    const failed = exam.results.filter((r) => r.verdict === 'failed');
+    if (failed.length) {
+      // The examiner can be wrong too, so a person decides.
+      task.passed = false;
+      const fix = await o.approve('exam', { kind: 'exam', failed: failed.length });
+      if (o.signal.aborted) return 'stopped';
+      exam.decision = fix ? 'fix' : 'ignore';
+      o.emit({ type: 'exam-end', exam });
+      if (fix) {
+        task.plan = { ...task.plan!, checks: [...task.plan!.checks, ...failed.map((r) => r.check)] };
+        addUserText(
+          o.messages,
+          `【验收程序】公开标准已通过，但隐藏考题发现了问题，用户确认需要修复。这些题已加入正式标准：\n\n${failed.map((r) => `未通过：${r.name}（依据用户的话：“${r.basis}”）\n${r.detail}`).join('\n\n')}\n\n请修复真正的原因，不要只针对这些数据做特殊处理，然后结束回复。`,
+        );
+        return 'repair';
+      }
+      task.passed = true;
+    }
+  }
+  if (o.drill) {
+    o.emit({ type: 'drill-start' });
+    task.drill = await o.drill(task.plan!, results).catch((e): Drill => ({ faults: [], note: `演习没有完成：${describeError(e)}` }));
+    o.emit({ type: 'drill-end', drill: task.drill });
+    if (o.signal.aborted) return 'stopped';
+  }
+  return 'done';
+}
 
 /** Model → tools → model until it stops calling tools; then the approved checks decide whether it is done. */
 export async function runAgent(o: RunOptions): Promise<Done> {
   const stopped: Done = { type: 'done', status: 'stopped' };
   const { task } = o;
   let roundsThisRun = 0;
-  const system = systemPrompt(o.root) + (await projectRules(o.root));
+  const system = systemPrompt(o.root) + (await projectRules(o.root)) + guardList(task.guards);
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
     let reply: Anthropic.Message;
@@ -161,12 +236,7 @@ export async function runAgent(o: RunOptions): Promise<Done> {
       return o.signal.aborted ? stopped : { type: 'done', status: 'error', message: describeError(e) };
     }
 
-    const u = reply.usage;
-    o.emit({
-      type: 'usage',
-      input: u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
-      output: u.output_tokens,
-    });
+    o.usage(reply.usage);
     if (reply.stop_reason === 'refusal') {
       return { type: 'done', status: 'error', message: '模型拒绝了这个请求。' };
     }
@@ -189,14 +259,19 @@ export async function runAgent(o: RunOptions): Promise<Done> {
 
       const round = task.rounds.length + 1;
       o.emit({ type: 'verify-start', round, names: task.plan.checks.map((c) => c.name) });
-      const results = await o.verify(task.plan, o.signal);
+      const results = await verifyAll(o, task.plan);
       if (o.signal.aborted) return stopped;
       const record: Round = { round, results };
       task.rounds.push(record);
       task.dirty = false;
       task.passed = results.length > 0 && results.every((r) => r.passed);
       o.emit({ type: 'verify-end', ...record });
-      if (task.passed) return { type: 'done', status: 'finished' };
+      if (task.passed) {
+        const next = await deepen(o, results);
+        if (next === 'stopped') return stopped;
+        if (next === 'done') return { type: 'done', status: 'finished' };
+        continue;
+      }
       addUserText(o.messages, failureText(record));
       if (++roundsThisRun >= MAX_ROUNDS) {
         return { type: 'done', status: 'error', message: `连续 ${MAX_ROUNDS} 轮验收未通过，已停止自动返工。任务没有完成。` };
@@ -213,7 +288,7 @@ export async function runAgent(o: RunOptions): Promise<Done> {
         type: 'tool-start', id: call.id, name: call.name,
         title: isPlan ? '计划与验收标准' : toolTitle(call.name, call.input),
       });
-      let result: { ok: boolean; output: string };
+      let result: ToolResult;
       if (o.signal.aborted) result = { ok: false, output: '错误：用户已停止任务，未执行' };
       else if (reply.stop_reason !== 'tool_use') {
         result = { ok: false, output: '错误：输出被截断，参数可能不完整，未执行。请拆成更小的步骤重试。' };
@@ -227,13 +302,22 @@ export async function runAgent(o: RunOptions): Promise<Done> {
           journal: task.journal,
           signal: o.signal,
           approve: (detail) => o.approve(call.id, detail),
+          look: o.look,
         });
         // A failed command may still have changed files.
         if ((isEdit && result.ok) || call.name === 'run_command') task.dirty = true;
         if (isEdit && result.ok) o.emit({ type: 'changes', files: task.journal.size });
       }
       o.emit({ type: 'tool-end', id: call.id, ...result });
-      results.push({ type: 'tool_result', tool_use_id: call.id, content: result.output, is_error: !result.ok });
+      const image = result.image?.split(',')[1];
+      results.push({
+        type: 'tool_result',
+        tool_use_id: call.id,
+        content: image
+          ? [{ type: 'text', text: result.output }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } }]
+          : result.output,
+        is_error: !result.ok,
+      });
     }
     o.messages.push({ role: 'user', content: results });
     if (o.signal.aborted) return stopped;

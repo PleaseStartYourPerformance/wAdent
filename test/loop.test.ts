@@ -5,9 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { AgentEvent, ApprovalDetail } from '../src/shared/api.ts';
-import type { Plan } from '../src/shared/plan.ts';
-import { Journal } from '../src/main/agent/journal.ts';
-import { MAX_ROUNDS, runAgent, type TaskState } from '../src/main/agent/loop.ts';
+import type { Check, Drill, Exam, Guard, Plan } from '../src/shared/plan.ts';
+import { MAX_ROUNDS, newTask, runAgent, type TaskState } from '../src/main/agent/loop.ts';
 import { parsePlan } from '../src/main/agent/plan.ts';
 import { buildReport } from '../src/main/verify/report.ts';
 import { startMock, type Reply } from './mock-server.ts';
@@ -18,6 +17,10 @@ interface Extra {
   plan?: Plan | null;
   verdicts?: boolean[];
   approve?: (d: ApprovalDetail) => boolean;
+  guards?: Guard[];
+  guardVerdicts?: boolean[];
+  exam?: Exam;
+  drill?: Drill;
 }
 
 async function setup(t: TestContext, replies: Reply[], extra: Extra = {}) {
@@ -28,12 +31,13 @@ async function setup(t: TestContext, replies: Reply[], extra: Extra = {}) {
     await rm(root, { recursive: true, force: true });
   });
   const events: AgentEvent[] = [];
-  const verified: Plan[] = [];
+  const verified: Check[][] = [];
+  const guardVerdicts = extra.guardVerdicts ?? [];
   const verdicts = extra.verdicts ?? [];
   const controller = new AbortController();
   const messages: Anthropic.MessageParam[] = [{ role: 'user', content: '开始' }];
   const task: TaskState = {
-    plan: extra.plan === undefined ? PLAN : extra.plan, dirty: false, passed: false, baseline: null, rounds: [], journal: new Journal(),
+    ...newTask(), plan: extra.plan === undefined ? PLAN : extra.plan, guards: extra.guards ?? [],
   };
   const run = (onEvent?: (e: AgentEvent) => void) =>
     runAgent({
@@ -45,8 +49,15 @@ async function setup(t: TestContext, replies: Reply[], extra: Extra = {}) {
       task,
       signal: controller.signal,
       approve: async (_id, d) => extra.approve?.(d) ?? true,
-      verify: async (plan) => {
-        verified.push(plan);
+      usage: () => {},
+      examine: extra.exam && (async () => extra.exam!),
+      drill: extra.drill && (async () => extra.drill!),
+      verify: async (checks, source) => {
+        if (source === 'guard') {
+          const passed = guardVerdicts.shift() ?? true;
+          return checks.map((c) => ({ name: c.name, type: c.type, passed, detail: passed ? '' : '回归 R7', durationMs: 1 }));
+        }
+        verified.push(checks);
         const passed = verdicts.shift() ?? true;
         return [{ name: '能运行', type: 'command', passed, detail: passed ? '' : '错误详情 E42', durationMs: 1 }];
       },
@@ -82,7 +93,7 @@ test('没有获批的计划就不能改文件；获批后才能写并触发验�
   assert.equal((await s.run()).status, 'finished');
   const ends = s.events.filter((e) => e.type === 'tool-end').map((e) => e.ok);
   assert.deepEqual(ends, [false, true, true]);
-  assert.deepEqual(s.verified, [PLAN, PLAN]); // once before the work, once after
+  assert.deepEqual(s.verified, [PLAN.checks, PLAN.checks]); // once before the work, once after
   assert.equal(s.task.rounds.length, 1);
   assert.equal(s.task.passed, true);
 });

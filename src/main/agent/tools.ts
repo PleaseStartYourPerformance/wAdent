@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { ApprovalDetail } from '../../shared/api.ts';
 import { clip, runCommand } from './command.ts';
 import type { Journal } from './journal.ts';
-import { hash, readText, resolveInside, ToolError } from './workspace.ts';
+import { hash, passesThrough, readText, resolveInside, ToolError } from './workspace.ts';
 
 export interface ToolContext {
   root: string;
@@ -14,6 +14,15 @@ export interface ToolContext {
   journal: Journal;
   signal: AbortSignal;
   approve(detail: ApprovalDetail): Promise<boolean>;
+  /** Opens a page in the isolated browser and reports what a user would see. */
+  look?(page: string, width: number): Promise<{ detail: string; screenshot?: string }>;
+}
+
+export interface ToolResult {
+  ok: boolean;
+  output: string;
+  /** JPEG data URL. */
+  image?: string;
 }
 
 type Input = Record<string, unknown>;
@@ -23,7 +32,7 @@ interface Tool {
   properties: Record<string, { type: 'string' | 'integer' | 'boolean'; description: string }>;
   required: string[];
   title(input: Input): string;
-  run(input: Input, ctx: ToolContext): Promise<string>;
+  run(input: Input, ctx: ToolContext): Promise<string | { text: string; image?: string }>;
 }
 
 const IGNORED = new Set(['.git', 'node_modules', 'dist', 'build', 'release', 'out', '.cache', '.venv', '__pycache__']);
@@ -54,6 +63,7 @@ const show = (root: string, file: string) => path.relative(root, file).replaceAl
 
 async function applyEdit(file: string, before: string | null, after: string, ctx: ToolContext): Promise<string> {
   const rel = show(ctx.root, file);
+  if (passesThrough(path.relative(ctx.root, file), '.wadent')) throw new ToolError('.wadent 由程序管理，不能修改');
   if (before === after) throw new ToolError('修改前后内容相同，没有需要写入的变化');
   const patch = createPatch(rel, before ?? '', after, '', '', { context: 3, timeout: 2000 });
   const approved = await ctx.approve({
@@ -202,6 +212,23 @@ const TOOLS: Record<string, Tool> = {
     },
   },
 
+  look_at_page: {
+    description:
+      '在隔离的浏览器中打开项目里的网页，返回截图、可见文字和脚本报错。改完界面后用它亲眼确认布局和内容，不需要用户批准。',
+    properties: {
+      page: { type: 'string', description: '项目内的 HTML 文件路径，如 index.html' },
+      width: { type: 'integer', description: '窗口宽度，默认 1280；检查手机布局用 390' },
+    },
+    required: ['page'],
+    title: (i) => `查看网页 ${i.page}${i.width ? `（宽 ${i.width}）` : ''}`,
+    async run(input, ctx) {
+      if (!ctx.look) throw new ToolError('当前无法打开网页');
+      const width = Math.min(1920, Math.max(320, (input.width as number) ?? 1280));
+      const seen = await ctx.look(input.page as string, width);
+      return { text: seen.detail, image: seen.screenshot };
+    },
+  },
+
   run_command: {
     description:
       '在项目根目录执行一条 Windows PowerShell 5.1 命令，返回退出码和输出。不支持 &&，请用 ; 或 if ($?) {}。' +
@@ -259,11 +286,12 @@ export async function runTool(
   name: string,
   input: unknown,
   ctx: ToolContext,
-): Promise<{ ok: boolean; output: string }> {
+): Promise<ToolResult> {
   try {
     const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
     if (!tool) throw new ToolError(`没有名为 ${name} 的工具`);
-    return { ok: true, output: clip(await tool.run(validate(tool, input), ctx), 100_000) };
+    const r = await tool.run(validate(tool, input), ctx);
+    return typeof r === 'string' ? { ok: true, output: clip(r, 100_000) } : { ok: true, output: clip(r.text, 100_000), image: r.image };
   } catch (e) {
     // Some compatible APIs ignore is_error, so the text itself must say that it failed.
     return { ok: false, output: `错误：${e instanceof Error ? e.message : String(e)}` };
