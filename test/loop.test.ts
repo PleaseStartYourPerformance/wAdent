@@ -188,6 +188,24 @@ test('计划校验：拒绝空标准、没有断言的检查和无效步骤', ()
   assert.equal(parsePlan(browser([{ action: 'expect_count', selector: 'li', count: 0, extra: 1 }])).checks.length, 1);
 });
 
+test('开发服务器标准：serve+url 合法，单独 url 或非法 page 被拒', () => {
+  const base = { summary: 's', steps: [], checks: [{ type: 'browser', name: 'n', page: '/', steps: [{ action: 'expect_visible', selector: '#a' }] }] };
+  assert.throws(() => parsePlan(base), /page/); // "/" is not an HTML file and there is no url
+  const dev = structuredClone(base);
+  (dev.checks[0] as Record<string, unknown>).serve = 'npm run dev';
+  (dev.checks[0] as Record<string, unknown>).url = 'http://localhost:5173/';
+  const plan = parsePlan(dev);
+  const check = plan.checks[0] as Extract<Plan['checks'][number], { type: 'browser' }>;
+  assert.equal(check.serve, 'npm run dev');
+  assert.equal(check.url, 'http://localhost:5173/');
+  const bad = structuredClone(dev);
+  (bad.checks[0] as Record<string, unknown>).url = 'javascript:alert(1)';
+  assert.throws(() => parsePlan(bad));
+  const noServe = structuredClone(base);
+  (noServe.checks[0] as Record<string, unknown>).url = 'http://localhost:5173/';
+  assert.throws(() => parsePlan(noServe), /serve/);
+});
+
 test('报告会转义内容', () => {
   const html = buildReport({
     request: '<script>alert(1)</script>', project: 'p', plan: PLAN, baseline: null, files: ['<i>.js'],

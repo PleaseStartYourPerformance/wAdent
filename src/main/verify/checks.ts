@@ -14,6 +14,8 @@ export interface BrowserOptions {
   width?: number;
   /** Adds the visible text of the page to the detail. */
   text?: boolean;
+  /** Serve commands approved on this computer (guards); others are refused. */
+  trusted?: Set<string>;
   onLive?(live: Live): void;
 }
 export type BrowserRunner = (root: string, check: BrowserCheck, signal: AbortSignal, options?: BrowserOptions) => Promise<Outcome>;
@@ -21,7 +23,13 @@ export type BrowserRunner = (root: string, check: BrowserCheck, signal: AbortSig
 const COMMAND_TIMEOUT = 180;
 
 async function runOne(root: string, check: Check, browser: BrowserRunner, signal: AbortSignal, options: BrowserOptions): Promise<Outcome> {
-  if (check.type === 'browser') return browser(root, check, signal, options);
+  if (check.type === 'browser') {
+    // Only guard runs pass `trusted`; plan checks were approved with the plan itself.
+    if (check.serve && options.trusted && !options.trusted.has(check.serve)) {
+      return { passed: false, detail: `这条守护标准会启动命令“${check.serve}”，但它没有在这台电脑上批准过，没有执行。` };
+    }
+    return browser(root, check, signal, options);
+  }
   const r = await runCommand(check.command, root, COMMAND_TIMEOUT * 1000, signal);
   const head = r.ended === 'timeout' ? `超过 ${COMMAND_TIMEOUT} 秒未结束，已终止` : `退出码 ${r.exitCode}`;
   return { passed: r.ended === 'exit' && r.exitCode === 0, detail: `> ${check.command}\n${head}\n${r.output}`.trim() };

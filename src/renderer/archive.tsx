@@ -51,7 +51,7 @@ export function Archive({ hasProject, onClose }: { hasProject: boolean; onClose(
               <p className="hint">{date} · 来自任务“{task}”</p>
               {!trusted && <p className="hint">这条命令没有在这台电脑上批准过，为了安全不会自动执行。</p>}
               <pre className="patch">
-                {check.type === 'command' ? check.command : [`打开 ${check.page}`, ...check.steps.map(describeStep)].join('\n')}
+                {check.type === 'command' ? check.command : [check.serve ? `启动 ${check.serve}` : '', check.url ?? `打开 ${check.page}`, ...check.steps.map(describeStep)].filter(Boolean).join('\n')}
               </pre>
               <button onClick={() => void remove(check.name)}>不再守护</button>
             </details>

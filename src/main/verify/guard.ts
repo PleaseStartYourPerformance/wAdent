@@ -8,10 +8,14 @@ import { readText, resolveInside } from '../agent/workspace.ts';
 
 const MAX_GUARDS = 60;
 
+/** Commands that may run without a fresh approval: `command` checks and browser checks' `serve`. */
+const commandOf = (c: Check) => (c.type === 'command' ? c.command : (c.serve ?? ''));
+
 /**
  * Checks that passed once and are run again in every later task, so that finished features stay finished.
  * They live in the project (.wadent/guard.json) and can be shared through Git. Because of that, a command in
- * the file only runs if it was approved on this computer; browser checks are isolated and always run.
+ * the file (a `command` check, or a browser check's `serve`) only runs if it was approved on this computer;
+ * plain browser checks are isolated and always run.
  */
 export class GuardStore {
   private readonly trustFile: string;
@@ -44,7 +48,8 @@ export class GuardStore {
     return entries.slice(-MAX_GUARDS).flatMap((e): Guard[] => {
       try {
         const check = parseCheck(e?.check, '守护标准');
-        const trusted = check.type === 'browser' || trust.has(this.trustKey(root, check.command));
+        const command = commandOf(check);
+        const trusted = command === '' || trust.has(this.trustKey(root, command));
         return [{ check, task: String(e.task ?? '').slice(0, 200), date: String(e.date ?? ''), trusted }];
       } catch {
         return [];
@@ -78,7 +83,10 @@ export class GuardStore {
       added.push({ check: { ...check, name }, task: task.slice(0, 200), date, trusted: true });
     }
     const trust = await this.trusted();
-    for (const c of checks) if (c.type === 'command') trust.add(this.trustKey(root, c.command));
+    for (const c of checks) {
+      const command = commandOf(c);
+      if (command) trust.add(this.trustKey(root, command));
+    }
     await writeFile(this.trustFile, JSON.stringify([...trust]));
     await this.write(root, [...kept, ...added].slice(-MAX_GUARDS), journal);
     return added.length;

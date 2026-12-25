@@ -1,4 +1,5 @@
 import { BrowserWindow, session } from 'electron';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,6 +14,47 @@ const CHECK_TIMEOUT = 60_000;
 const QUICK_STEP_TIMEOUT = 2_000;
 const QUICK_CHECK_TIMEOUT = 10_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Starts a dev-server command in the project and resolves once url answers, or rejects on timeout/exit.
+ * The whole process tree is killed when the check ends.
+ */
+async function startServer(root: string, command: string, url: string, signal: AbortSignal, timeoutMs: number) {
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    '$OutputEncoding = [Text.Encoding]::UTF8',
+    "$ProgressPreference = 'SilentlyContinue'",
+    command,
+  ].join('\n');
+  const child = spawn('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
+    '-Command', '$s = $env:WADENT_SCRIPT; Remove-Item Env:WADENT_SCRIPT; Invoke-Expression $s',
+  ], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WADENT_SCRIPT: script } });
+  let output = '';
+  for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (c: string) => { output = (output + c).slice(-4000); });
+  const kill = () => {
+    signal.removeEventListener('abort', onAbort);
+    spawn('taskkill.exe', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+  };
+  function onAbort() { kill(); }
+  signal.addEventListener('abort', onAbort, { once: true });
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      if (signal.aborted) throw new Error('已停止');
+      if (child.exitCode !== null) throw new Error(`开发服务器提前退出（退出码 ${child.exitCode}）\n${output}`);
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(2000) });
+        if (r.status < 500) return { output, kill };
+      } catch { /* not up yet */ }
+      if (Date.now() > deadline) throw new Error(`开发服务器在 ${Math.round(timeoutMs / 1000)} 秒内没有就绪\n${output}`);
+      await sleep(400);
+    }
+  } catch (e) {
+    kill();
+    throw e;
+  }
+}
 
 const KEYS: Record<string, [code: number, text?: string]> = {
   Enter: [13, '\r'], Escape: [27], Tab: [9], Backspace: [8], Delete: [46], Space: [32, ' '],
@@ -30,11 +72,28 @@ const FIND = `((sel, contains) => [...document.querySelectorAll(sel)].filter((e)
 export const runBrowserCheck: BrowserRunner = async (root, check, signal, options = {}) => {
   const { overlay, quick, slow, onLive, width = 1280 } = options;
   const height = width < 600 ? 844 : 800;
-  const file = await resolveInside(root, check.page);
-  if (!(await stat(file).catch(() => null))?.isFile()) return { passed: false, detail: `页面不存在：${check.page}` };
-  signal.throwIfAborted();
 
-  const server = await serveProject(root, path.relative(root, file), overlay);
+  // A check may boot a real dev server and open a URL; otherwise it opens a project file.
+  const log: string[] = [];
+  let server: { url: string; close(): void } | null = null;
+  let devServer: { kill(): void } | null = null;
+  let startUrl: string;
+  let label: string;
+  if (check.url && check.serve) {
+    const ready = await startServer(root, check.serve, check.url, signal, (quick ? QUICK_CHECK_TIMEOUT : CHECK_TIMEOUT) * (slow ? 3 : 1));
+    devServer = { kill: () => ready.kill() };
+    startUrl = check.url;
+    label = `启动 ${check.serve}，打开 ${check.url}`;
+    const out = ready.output.trim();
+    if (out) log.push(`（开发服务器输出：${out.slice(0, 1500)}）`);
+  } else {
+    const file = await resolveInside(root, check.page);
+    if (!(await stat(file).catch(() => null))?.isFile()) return { passed: false, detail: `页面不存在：${check.page}` };
+    server = await serveProject(root, path.relative(root, file), overlay);
+    startUrl = server.url;
+    label = `打开 ${check.page}`;
+  }
+  signal.throwIfAborted();
   // An in-memory profile per check: no logins, no storage left over from another check.
   const profile = session.fromPartition(`verify-${randomUUID()}`);
   profile.setPermissionRequestHandler((_wc, _permission, done) => done(false));
@@ -59,7 +118,6 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal, option
     });
   }
 
-  const log: string[] = [];
   const errors: string[] = [];
   let stuck = false;
   const cdp = (method: string, params: object = {}) => wc.debugger.sendCommand(method, params);
@@ -184,7 +242,7 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal, option
     await cdp('Runtime.enable');
     await cdp('Page.enable');
     await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
-    await win.loadURL(server.url);
+    await win.loadURL(startUrl);
     for (const s of check.steps) {
       onLive?.({ check: check.name, step: describeStep(s) });
       if (slow) await sleep(350);
@@ -228,7 +286,7 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal, option
     const shot = await Promise.race([wc.capturePage().catch(() => null), sleep(3000).then(() => null)]);
     return {
       passed: passed && errors.length === 0,
-      detail: [`打开 ${check.page}`, ...log].join('\n'),
+      detail: [label, ...log].join('\n'),
       screenshot: shot && !shot.isEmpty() ? `data:image/jpeg;base64,${shot.toJPEG(80).toString('base64')}` : undefined,
       ...(stuck && errors.length === 0 ? { stuck: true } : {}),
     };
@@ -236,6 +294,7 @@ export const runBrowserCheck: BrowserRunner = async (root, check, signal, option
     clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
     if (!win.isDestroyed()) win.destroy();
-    server.close();
+    server?.close();
+    devServer?.kill();
   }
 };

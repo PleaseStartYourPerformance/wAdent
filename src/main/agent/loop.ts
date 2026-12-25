@@ -50,6 +50,8 @@ export interface RunOptions {
   look?: ToolContext['look'];
   usage(usage: Anthropic.Usage): void;
   emit(event: AgentEvent): void;
+  /** Summarizes older history when the conversation grows too long. */
+  compact?(messages: Anthropic.MessageParam[]): Promise<Anthropic.MessageParam[] | null>;
 }
 
 /** Reads the project's own conventions, the way other coding agents do. */
@@ -88,6 +90,7 @@ const systemPrompt = (root: string) => `你是 wAdent，一个在用户 Windows 
 验收标准的写法：
 - 覆盖用户的每项要求，写用户能感受到的行为，包括一两个容易出错的情况（如空输入、刷新后数据还在）。
 - 网页用 browser 类型，选择器在写代码时必须照着实现；其他程序用 command 类型。
+- 项目是纯静态网页时，page 写 HTML 文件；项目需要开发服务器（如 Vite、Next）时，serve 写启动命令、url 写本机地址，程序会启动、验收、再关掉。
 - 用户没有指定技术时，小网页优先用不需要安装依赖的 HTML/CSS/JS，JS 测试用 node --test。
 
 原则：
@@ -217,6 +220,22 @@ async function deepen(o: RunOptions, results: CheckResult[]): Promise<'done' | '
   return 'done';
 }
 
+/** Rough size of the history in characters; used to decide when to compact. */
+const estimateChars = (messages: Anthropic.MessageParam[]) => JSON.stringify(messages).length;
+
+/** Keeps the newest part of the history; the rest is replaced by a summary written by the model. */
+const COMPACT_AT = 240_000; // chars of JSON, roughly 60–80k tokens
+const KEEP_CHARS = 60_000;
+
+async function maybeCompact(o: RunOptions) {
+  if (!o.compact || estimateChars(o.messages) < COMPACT_AT) return;
+  const before = o.messages.length;
+  const summary = await o.compact(o.messages).catch(() => null);
+  if (!summary || summary.length === 0 || estimateChars(summary) >= COMPACT_AT) return;
+  o.messages.splice(0, o.messages.length, ...summary);
+  o.emit({ type: 'compacted', dropped: Math.max(0, before - summary.length) });
+}
+
 /** Model → tools → model until it stops calling tools; then the approved checks decide whether it is done. */
 export async function runAgent(o: RunOptions): Promise<Done> {
   const stopped: Done = { type: 'done', status: 'stopped' };
@@ -225,6 +244,8 @@ export async function runAgent(o: RunOptions): Promise<Done> {
   const system = systemPrompt(o.root) + (await projectRules(o.root)) + guardList(task.guards);
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
+    await maybeCompact(o);
+    if (o.signal.aborted) return stopped;
     let reply: Anthropic.Message;
     try {
       const stream = o.client.messages.stream(

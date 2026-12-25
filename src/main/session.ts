@@ -6,6 +6,7 @@ import type { Exam, Guard } from '../shared/plan.ts';
 import { writeExam } from './agent/examiner.ts';
 import { Journal } from './agent/journal.ts';
 import { addUserText, newTask, runAgent } from './agent/loop.ts';
+import { clip } from './agent/command.ts';
 import { estimateCost } from './pricing.ts';
 import { appendRecord } from './record.ts';
 import { readApiKey, viewSettings } from './settings.ts';
@@ -29,6 +30,8 @@ export class Session {
   private guardJournal = new Journal();
   private report: string | null = null;
   private editsAllowed = false;
+  /** Commands in this conversation the user chose not to be asked about again. */
+  private readonly allowedCommands = new Set<string>();
   private note = '';
   private running: AbortController | null = null;
   private pending = new Map<string, (answer: ApprovalAnswer) => void>();
@@ -66,6 +69,11 @@ export class Session {
     this.said = [...this.said, text].slice(-6);
     if (!this.task.plan) this.request = text;
     this.task.dirty &&= this.task.plan !== null;
+    // A finished task releases its blanket approvals; an unfinished plan keeps them.
+    if (this.task.passed) {
+      this.editsAllowed = false;
+      this.allowedCommands.clear();
+    }
     addUserText(this.messages, this.note + text);
     this.note = '';
 
@@ -94,10 +102,13 @@ export class Session {
         usage,
         emit: this.emit,
         approve: (id, detail) => this.approve(id, detail, signal),
-        verify: (checks, source) =>
-          source === 'plan'
-            ? runChecks(workspace, checks, runBrowserCheck, signal, watch)
-            : runChecks(workspace, checks, runBrowserCheck, signal, {}, 3),
+        verify: async (checks, source) => {
+          if (source === 'plan') return runChecks(workspace, checks, runBrowserCheck, signal, watch);
+          // Guards run several at once; serve commands must be ones approved on this computer.
+          const trusted = new Set((await this.guards.list(workspace)).filter((g) => g.trusted)
+            .map((g) => (g.check.type === 'command' ? g.check.command : (g.check.serve ?? ''))).filter(Boolean));
+          return runChecks(workspace, checks, runBrowserCheck, signal, { trusted }, 3);
+        },
         look: (page, width) =>
           runBrowserCheck(workspace, { type: 'browser', name: page, page, steps: [] }, signal, { width, text: true }),
         examine: !strict ? undefined : async (plan): Promise<Exam> => {
@@ -113,6 +124,7 @@ export class Session {
         },
         drill: !strict ? undefined : async (plan, results) =>
           runDrill({ root: workspace, changes: await this.task.journal.changes(), checks: plan.checks, results, browser: runBrowserCheck, signal }),
+        compact: async (messages) => this.compact(client, model, messages, signal, usage),
       });
     };
     void run()
@@ -127,6 +139,63 @@ export class Session {
         this.running = null;
         this.emit(done);
       });
+  }
+
+  /**
+   * Replaces older history with a summary. Keeps the newest messages verbatim and the first user
+   * message (the task), so the conversation stays valid and the model remembers what it was asked.
+   */
+  private async compact(
+    client: Anthropic,
+    model: string,
+    messages: Anthropic.MessageParam[],
+    signal: AbortSignal,
+    usage: (u: Anthropic.Usage) => void,
+  ): Promise<Anthropic.MessageParam[] | null> {
+    const KEEP = 8; // newest messages stay verbatim
+    const head = messages.slice(0, Math.max(1, messages.length - KEEP));
+    // The kept tail must start on a user message and must not begin with a tool_result
+    // whose tool_use was summarized away; otherwise the roles or pairs would be invalid.
+    let tail = messages.slice(-KEEP);
+    while (tail.length > 2 && (tail[0]!.role !== 'user' ||
+           (typeof tail[0]!.content !== 'string' && tail[0]!.content.some((b) => b.type === 'tool_result')))) {
+      tail = tail.slice(1);
+    }
+    // Tool results dominate the size; flatten everything older to readable text.
+    const flat = head.map((m) => {
+      const text = typeof m.content === 'string'
+        ? m.content
+        : m.content.map((b) => {
+            if (b.type === 'text') return b.text;
+            if (b.type === 'tool_use') return `[调用工具 ${b.name}]`;
+            if (b.type === 'tool_result') {
+              const body = typeof b.content === 'string' ? b.content : (b.content ?? []).map((c) => (c.type === 'text' ? c.text : '[图片]')).join('');
+              return `[工具结果${b.is_error ? '（失败）' : ''}] ${clip(body, 4_000)}`;
+            }
+            if (b.type === 'thinking') return '[思考]';
+            if (b.type === 'image') return '[图片]';
+            return '';
+          }).join('\n');
+      return `${m.role === 'user' ? '用户' : '助手'}：${clip(text, 30_000)}`;
+    }).join('\n\n');
+    const reply = await client.messages.create(
+      {
+        model,
+        max_tokens: 4_000,
+        system: '把下面的编程智能体工作记录压缩成一段摘要，供同一个智能体继续工作。必须保留：用户的每个要求、已批准的计划和验收标准、已修改的文件、验收结果、还没做完的事。不要编造。用中文。',
+        messages: [{ role: 'user', content: flat.slice(0, 400_000) }],
+      },
+      { signal },
+    );
+    usage(reply.usage);
+    const summary = reply.content.find((b) => b.type === 'text')?.text?.trim();
+    if (!summary) return null;
+    const first = messages[0];
+    return [
+      { role: 'user', content: typeof first?.content === 'string' ? first.content : JSON.stringify(first?.content) },
+      { role: 'assistant', content: `（以下是较早历史的摘要，之后是最近的原文）\n\n${summary}` },
+      ...tail,
+    ];
   }
 
   /** Turns what passed into guards for later tasks, and notes how truthful the model's claims were. */
@@ -174,6 +243,7 @@ export class Session {
   private async approve(id: string, detail: ApprovalDetail, signal: AbortSignal): Promise<boolean> {
     if (signal.aborted) return false;
     if (detail.kind === 'edit' && this.editsAllowed) return true;
+    if (detail.kind === 'command' && this.allowedCommands.has(detail.command)) return true;
     const answer = await new Promise<ApprovalAnswer>((resolve) => {
       this.pending.set(id, resolve);
       signal.addEventListener('abort', () => resolve('reject'), { once: true });
@@ -183,7 +253,8 @@ export class Session {
     // For a plan this means: approve it, and do not ask again for each file.
     const editsToo = answer === 'allow-edits' && (detail.kind === 'plan' || detail.kind === 'edit');
     if (editsToo) this.editsAllowed = true;
-    return answer === 'allow' || editsToo;
+    if (answer === 'allow-run' && detail.kind === 'command') this.allowedCommands.add(detail.command);
+    return answer !== 'reject';
   }
 
   answer(id: string, answer: ApprovalAnswer) {
@@ -224,5 +295,6 @@ export class Session {
     this.report = null;
     this.note = '';
     this.editsAllowed = false;
+    this.allowedCommands.clear();
   }
 }

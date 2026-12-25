@@ -32,7 +32,7 @@ export type ApprovalDetail =
   | { kind: 'plan'; plan: Plan }
   | { kind: 'exam'; failed: number };
 
-export type ApprovalAnswer = 'allow' | 'allow-edits' | 'reject';
+export type ApprovalAnswer = 'allow' | 'allow-edits' | 'allow-run' | 'reject';
 
 export type AgentEvent =
   | { type: 'thinking'; delta: string }
@@ -50,6 +50,7 @@ export type AgentEvent =
   | { type: 'guarded'; added: number; total: number }
   | { type: 'changes'; files: number }
   | { type: 'usage'; input: number; output: number; cost: number | null }
+  | { type: 'compacted'; dropped: number }
   | { type: 'done'; status: 'finished' | 'stopped' | 'error'; message?: string };
 
 /** How reliable a model's "done" has been, added up over all tasks on this computer. */

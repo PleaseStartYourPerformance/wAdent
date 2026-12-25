@@ -14,6 +14,8 @@ export const checkSchema = {
     name: text('用用户看得懂的话描述，如“能添加待办”'),
     command: text('type=command 时必填：PowerShell 命令，退出码 0 为通过，必须能自己结束'),
     page: text('type=browser 时必填：项目内的 HTML 文件路径，如 index.html。每条标准都在全新的浏览器环境中打开'),
+    serve: text('type=browser 可选：需要先启动开发服务器时填，如 "npm run dev"。程序会启动它、等 url 可访问、验收完关掉'),
+    url: text('type=browser 可选：配合 serve，服务器起来后打开的完整地址，如 http://localhost:5173/。不给则打开 page 文件'),
     steps: {
       type: 'array',
       description: 'type=browser 时必填：依次执行的操作和断言，至少一个 expect_*。页面有未捕获的异常也算不通过',
@@ -108,12 +110,21 @@ export function parseCheck(c: unknown, where: string): Check {
   const name = str(c.name, `${where}的 name`);
   if (c.type === 'command') return { type: 'command', name, command: str(c.command, `${where}的 command`) };
   if (c.type !== 'browser') throw new ToolError(`${where}的 type 必须是 command 或 browser`);
+  const serve = typeof c.serve === 'string' && c.serve.trim() ? c.serve.trim() : undefined;
+  const url = typeof c.url === 'string' && c.url.trim() ? c.url.trim() : undefined;
+  if (url) {
+    if (!serve) throw new ToolError(`${where}的 url 必须和 serve 一起用`);
+    if (!/^https?:\/\//.test(url)) throw new ToolError(`${where}的 url 必须以 http:// 或 https:// 开头`);
+  }
   const page = str(c.page, `${where}的 page`);
-  if (!/\.html?$/i.test(page)) throw new ToolError(`${where}的 page 必须是项目内的 HTML 文件`);
+  if (!url && !/\.html?$/i.test(page)) throw new ToolError(`${where}的 page 必须是项目内的 HTML 文件`);
   if (!Array.isArray(c.steps)) throw new ToolError(`${where}缺少 steps`);
   const steps = c.steps.map((s: unknown, n) => parseStep(s, `${where}第 ${n + 1} 步`));
   if (!steps.some((s) => s.action.startsWith('expect_'))) throw new ToolError(`${where}没有任何 expect_* 断言，无法判断对错`);
-  return { type: 'browser', name, page, steps };
+  const check: Extract<Check, { type: 'browser' }> = { type: 'browser', name, page, steps };
+  if (serve) check.serve = serve;
+  if (url) check.url = url;
+  return check;
 }
 
 /** Validates the model's plan and copies only the known fields, so what runs is what the user was shown. */

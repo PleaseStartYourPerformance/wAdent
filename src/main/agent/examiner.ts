@@ -81,7 +81,7 @@ export async function writeExam(o: {
   signal: AbortSignal;
   onUsage(usage: Anthropic.Usage): void;
 }): Promise<{ questions: Question[]; dropped: number }> {
-  const pages = o.plan.checks.flatMap((c) => (c.type === 'browser' ? [c.page] : []));
+  const pages = o.plan.checks.flatMap((c) => (c.type === 'browser' && !c.url ? [c.page] : []));
   let code = '';
   for (const rel of new Set([...pages, ...o.files].map((f) => path.normalize(f)))) {
     const text = await resolveInside(o.root, rel).then(readText).catch(() => null);

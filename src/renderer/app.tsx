@@ -92,6 +92,8 @@ function reduce(s: State, a: Action): State {
       return { ...s, changed: a.files };
     case 'usage':
       return { ...s, input: s.input + a.input, output: s.output + a.output, cost: a.cost === null || s.cost === null ? null : s.cost + a.cost };
+    case 'compacted':
+      return add({ kind: 'notice', text: `历史过长，已压缩较早的 ${a.dropped} 条消息（前 10 轮仍保留原文）。` });
     case 'done':
       if (a.status === 'finished') return { ...s, running: false, live: null };
       return add(
@@ -124,7 +126,9 @@ function PlanView({ plan }: { plan: Plan }) {
         <details key={i} open={c.type === 'command'}>
           <summary>{c.type === 'browser' ? '浏览器' : '命令'} · {c.name}</summary>
           <pre className="patch">
-            {c.type === 'command' ? c.command : [`打开 ${c.page}`, ...c.steps.map(describeStep)].join('\n')}
+            {c.type === 'command'
+              ? c.command
+              : [c.serve ? `启动 ${c.serve}` : '', c.url ?? `打开 ${c.page}`, ...c.steps.map(describeStep)].filter(Boolean).join('\n')}
           </pre>
         </details>
       ))}
@@ -187,6 +191,11 @@ function Approval({ id, detail }: { id: string; detail: ApprovalDetail }) {
         {detail.kind !== 'command' && (
           <button disabled={answered} onClick={() => answer('allow-edits')}>
             {detail.kind === 'plan' ? '批准，且改文件不再询问' : '本次对话都允许改文件'}
+          </button>
+        )}
+        {detail.kind === 'command' && (
+          <button disabled={answered} onClick={() => answer('allow-run')}>
+            本次对话都允许命令
           </button>
         )}
         <button disabled={answered} onClick={() => answer('reject')}>拒绝</button>

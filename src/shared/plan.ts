@@ -14,7 +14,17 @@ export interface Step {
 
 export type Check =
   | { type: 'command'; name: string; command: string }
-  | { type: 'browser'; name: string; page: string; steps: Step[] };
+  | {
+      type: 'browser';
+      name: string;
+      /** Project HTML file to open, or a path like / when serve+url is used. */
+      page: string;
+      steps: Step[];
+      /** Optional dev-server command; verification starts it, waits for url, then kills it. */
+      serve?: string;
+      /** URL to open instead of serving page from disk. Only with serve. */
+      url?: string;
+    };
 
 export interface Plan {
   summary: string;
@@ -94,7 +104,7 @@ export interface Round {
 
 /** Two checks with the same key test the same thing, whatever they are called. */
 export const checkKey = (c: Check): string =>
-  JSON.stringify(c.type === 'command' ? [c.command] : [c.page, c.steps.map((s) => [s.action, s.selector, s.contains, s.value, s.count])]);
+  JSON.stringify(c.type === 'command' ? [c.command] : [c.page, c.serve ?? '', c.url ?? '', c.steps.map((s) => [s.action, s.selector, s.contains, s.value, s.count])]);
 
 export function describeStep(s: Step): string {
   const target = `${s.selector ?? ''}${s.contains ? `（含“${s.contains}”）` : ''}`;
